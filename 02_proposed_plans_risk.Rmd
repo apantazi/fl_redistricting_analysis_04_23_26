@@ -1,0 +1,309 @@
+---
+title: Six maximalist Republican redistricting plans for Florida, on the same vote
+  data
+subtitle: Seat math, swing exposure, and compactness compared with the enacted 2022
+  map
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    df_print: kable
+    theme: flatly
+    fig_width: 9
+    fig_height: 5.5
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE, message = FALSE, warning = FALSE,
+  fig.align = "left", dpi = 150
+)
+source("_setup.R")
+```
+
+```{r load}
+# Load enacted + six proposed plans.
+all_wide <- load_all_plans()
+
+# Long-form partisan vote history for every (plan, district, election).
+all_long <- long_elections(all_wide) |>
+  filter(!is.na(margin)) |>
+  mutate(
+    plan = factor(plan, levels = PLAN_FILES$plan),
+    district = sprintf("%s #%02d", plan, ID)
+  )
+
+plan_order <- PLAN_FILES$plan
+proposed_plans <- PLAN_FILES$plan[!PLAN_FILES$is_enacted]
+```
+
+## What this notebook is doing
+
+Florida has 28 U.S. House districts. The enacted 2022 map (`FL_2022_Congressional.csv`) is the status quo; the DeSantis proposed map represents the plan submitted to the Legislature for the April 28 special session.
+
+Every plan is scored against the **same underlying voter history** — Dave's Redistricting App re-aggregates precinct-level returns for each plan's district lines. So when the DeSantis map shows a different seat count than the enacted map, that difference is only about how the lines are drawn, not about voters shifting.
+
+## Seat math: how many seats each side wins under each plan
+
+```{r seat-math}
+seat_math <- all_long |>
+  filter(code %in% c("E_16_PRES","E_18_GOV","E_18_SEN","E_20_PRES", "E_24_PRES", "E_22_GOV", "E_22_SEN")) |>
+  group_by(plan, race_label) |>
+  summarize(
+    R_seats = sum(winner == "R"),
+    .groups = "drop"
+  )
+
+seat_math |>
+  pivot_wider(names_from = race_label,
+              values_from = c(R_seats),
+              names_glue = "{race_label}: {.value}") |>
+  arrange(match(plan, plan_order)) |>
+  kable(caption = "Republican seat totals under each plan, scored on seven benchmark contests. Total is 28.")
+```
+
+```{r seat-chart, fig.height=4.5}
+seat_long <- seat_math |>
+  pivot_longer(ends_with("seats"), names_to = "party", values_to = "seats") |>
+  mutate(party = str_remove(party, "_seats"),
+         party = factor(party, levels = c("D", "R"))) |>
+  mutate(plan = factor(plan, levels = rev(plan_order)))
+
+ggplot(seat_long, aes(y = plan, x = seats, fill = party)) +
+  geom_col() +
+  geom_text(aes(label = seats, color = party),
+            position = position_stack(vjust = 0.5),
+            size = 3.2, fontface = "bold", show.legend = FALSE) +
+  scale_fill_manual(values = PARTY_COLORS, name = NULL,
+                    labels = c(D = "Democratic seats", R = "Republican seats")) +
+  scale_color_manual(values = c(D = "white", R = "white"), guide = "none") +
+  facet_wrap(~ race_label, nrow = 1) +
+  labs(
+    title = "Seats carried by each party under each Florida plan, by benchmark contest",
+    subtitle = "Each bar sums to Florida's 28 congressional districts. The enacted 2022 map is the top bar.",
+    x = "Districts", y = NULL,
+    caption = "Source: Dave's Redistricting App. 'Carried' means the party had the two-party margin in that contest's district-aggregated result."
+  ) +
+  theme_fl() +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_blank())
+```
+
+## District margins on the 2024 presidential benchmark, sorted
+
+```{r strip-chart-24, fig.height=5}
+strip_24 <- all_long |>
+  filter(code == "E_24_PRES") |>
+  group_by(plan) |>
+  arrange(margin) |>
+  mutate(rank = row_number()) |>
+  ungroup()
+
+ggplot(strip_24, aes(x = rank, y = margin, color = margin > 0)) +
+  geom_hline(yintercept = 0, color = "#999999", linewidth = 0.3) +
+  geom_point(size = 2) +
+  scale_color_manual(values = c(`TRUE` = PARTY_COLORS[["D"]], `FALSE` = PARTY_COLORS[["R"]]),
+                     guide = "none") +
+  scale_y_continuous(labels = function(x) sprintf("%+d", round(x * 100))) +
+  facet_wrap(~ plan, nrow = 1) +
+  labs(
+    title = "2024 presidential two-party margin in each district, sorted within each Florida plan",
+    subtitle = "Each dot is one of a plan's 28 districts. Red = Trump margin; blue = Harris margin.",
+    x = "District rank (most Republican to most Democratic)",
+    y = "Dem margin (pts)",
+    caption = "Source: Dave's Redistricting App re-aggregated to each plan's district lines."
+  ) +
+  theme_fl() +
+  theme(axis.text.x = element_blank())
+```
+
+## Swing-exposed seats: Trump-2024 districts that voted Biden in 2020
+
+A single-election map can hide risk. A seat where Trump won in 2024 but Biden won in 2020 is one swing away from flipping back. The more of those a plan packs onto the Republican side of the ledger, the more that plan's seat count depends on 2024 conditions holding.
+
+```{r swing-exposed}
+by_plan_district <- all_long |>
+  filter(code %in% c("E_20_PRES", "E_24_PRES")) |>
+  select(plan, ID, code, margin) |>
+  pivot_wider(names_from = code, values_from = margin) |>
+  rename(margin_20 = E_20_PRES, margin_24 = E_24_PRES) |>
+  mutate(
+    winner_20 = if_else(margin_20 > 0, "D", "R"),
+    winner_24 = if_else(margin_24 > 0, "D", "R"),
+    category = case_when(
+      winner_24 == "R" & winner_20 == "D" ~ "Trump '24 / Biden '20 (flipped R)",
+      winner_24 == "D" & winner_20 == "R" ~ "Harris '24 / Trump '20 (flipped D)",
+      winner_24 == "R" & winner_20 == "R" ~ "Both Trump",
+      winner_24 == "D" & winner_20 == "D" ~ "Both Biden/Harris"
+    ),
+    swing = margin_24 - margin_20
+  )
+
+plan_summary <- by_plan_district |>
+  group_by(plan) |>
+  summarize(
+    R_seats_24 = sum(winner_24 == "R"),
+    R_seats_that_voted_Biden_20 = sum(winner_24 == "R" & winner_20 == "D"),
+    D_seats_24 = sum(winner_24 == "D"),
+    D_seats_that_voted_Trump_20 = sum(winner_24 == "D" & winner_20 == "R"),
+    share_R_seats_at_risk = R_seats_that_voted_Biden_20 / pmax(R_seats_24, 1),
+    .groups = "drop"
+  ) |>
+  arrange(match(plan, plan_order))
+
+plan_summary |>
+  transmute(
+    Plan = plan,
+    `Trump 2024 seats` = R_seats_24,
+    `…that voted Biden 2020` = R_seats_that_voted_Biden_20,
+    `Share of Trump seats built on a 2020 Biden district` = percent(share_R_seats_at_risk, accuracy = 1),
+    `Harris 2024 seats` = D_seats_24,
+    `…that voted Trump 2020` = D_seats_that_voted_Trump_20
+  ) |>
+  kable(caption = "For each plan, the number of 2024 Trump-won seats that had gone for Biden in 2020 (and vice versa). A higher share means more of the plan's GOP seat count depends on 2024 conditions holding.")
+```
+
+```{r split-signal-chart, fig.height=4.8}
+plan_summary |>
+  mutate(plan = factor(plan, levels = rev(plan_order))) |>
+  select(plan, R_seats_24, R_seats_that_voted_Biden_20) |>
+  pivot_longer(-plan, names_to = "bucket", values_to = "seats") |>
+  mutate(bucket = recode(bucket,
+                         R_seats_24 = "Total Trump-2024 seats",
+                         R_seats_that_voted_Biden_20 = "…that also voted Biden in 2020"),
+         bucket = factor(bucket, levels = c("Total Trump-2024 seats",
+                                            "…that also voted Biden in 2020"))) |>
+  ggplot(aes(y = plan, x = seats, fill = bucket)) +
+  geom_col(position = "identity", width = 0.75) +
+  geom_text(aes(label = seats), hjust = -0.25, size = 3.2, color = "#333333") +
+  scale_fill_manual(values = c("Total Trump-2024 seats" = "#F1C7C7",
+                               "…that also voted Biden in 2020" = PARTY_COLORS[["R"]]),
+                    name = NULL) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(
+    title = "Trump-2024 seats and the subset that backed Biden in 2020, by plan",
+    subtitle = "The dark red portion is seats whose Republican advantage depends on the 2020-to-2024 swing holding.",
+    x = "Districts", y = NULL,
+    caption = "Source: Dave's Redistricting App re-aggregated to each plan's lines."
+  ) +
+  theme_fl() +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_blank())
+```
+
+## How far would 2020 conditions have to return to erase each plan's GOP gains?
+
+```{r uniform-swing, fig.height=5.5, fig.width=10}
+library(ggrepel)
+
+# --- build the sweep data (same as before) ---
+sweep <- crossing(
+  plan = plan_order,
+  swing_pts = seq(-20, 20, by = 1)
+) |>
+  left_join(
+    by_plan_district |> select(plan, ID, margin_24),
+    by = "plan",
+    relationship = "many-to-many"
+  ) |>
+  mutate(
+    shifted_margin = margin_24 + swing_pts / 100,
+    shifted_winner = if_else(shifted_margin > 0, "D", "R")
+  ) |>
+  group_by(plan, swing_pts) |>
+  summarize(R_seats = sum(shifted_winner == "R"), .groups = "drop") |>
+  mutate(plan = factor(plan, levels = plan_order))
+
+plan_colors <- c("Enacted 2022" = "#000000", "DeSantis Proposed" = "#E04040")
+label_df <- sweep |> filter(swing_pts == max(swing_pts))
+
+ggplot(sweep, aes(x = swing_pts, y = R_seats, group = plan, color = plan)) +
+  geom_vline(xintercept = 0, color = "#BBBBBB", linewidth = 0.4) +
+  
+    geom_step(aes(color = plan), linewidth = 1.2) +
+
+
+  # Labels via ggrepel
+  geom_text_repel(
+    data = label_df,
+    aes(label = plan, color = plan),
+    direction = "y",
+    hjust = 0, nudge_x = 0.5,
+    segment.size = 0.3, 
+    size = 3.5, fontface = "bold",
+    show.legend = FALSE,
+    xlim = c(15.5, 25),
+    force = 2
+  ) +
+  
+  scale_color_manual(values = plan_colors, guide = "none") +
+  scale_x_continuous(
+    breaks = seq(-15, 15, 5),
+    labels = function(x) sprintf("%+d", x),
+    limits = c(-15, 22),
+    expand = expansion(mult = 0)
+  ) +
+  scale_y_continuous(breaks = seq(12, 28, 2)) +
+  labs(
+    title = "Republican seat count under Florida redistricting plans",
+        subtitle = "Black = Enacted 2022 map. Red = DeSantis' proposed map.",
+    x = "Uniform swing applied to every district's 2024 margin (pts toward Dems →)",
+    y = "Republican seats (of 28)",
+    caption = "Source: Dave's Redistricting App; uniform-swing simulation."
+  ) +
+  theme_fl() +
+  theme(
+    plot.margin = margin(5, 80, 5, 5)
+  ) +
+  coord_cartesian(clip = "off")
+```
+
+## Compactness: Reock, Polsby-Popper and KIWYSI across plans
+
+```{r compactness-compare, fig.height=5}
+compact <- all_wide |>
+  transmute(
+    plan = factor(plan, levels = plan_order),
+    ID,
+    Reock = as.numeric(Reock),
+    `Polsby-Popper` = as.numeric(`Polsby-Popper`),
+    `KIWYSI Score` = as.numeric(`KIWYSI Score`)
+  )
+
+compact_long <- compact |>
+  pivot_longer(-c(plan, ID), names_to = "metric", values_to = "value") |>
+  mutate(metric = factor(metric, levels = c("Reock", "Polsby-Popper", "KIWYSI Score")))
+
+ggplot(compact_long, aes(x = plan, y = value, fill = plan == "Enacted 2022")) +
+  geom_boxplot(outlier.shape = NA, width = 0.55) +
+  geom_jitter(color = "#555555", size = 1.1, alpha = 0.7, width = 0.15, height = 0) +
+  scale_fill_manual(values = c(`TRUE` = "#D9D9D9", `FALSE` = "#F5F5F5"), guide = "none") +
+  facet_wrap(~ metric, scales = "free_y") +
+  labs(
+    title = "Compactness scores for each plan's 28 districts",
+    subtitle = "Reock, Polsby-Popper and Know It When You See It: higher is more compact (max 1)",
+    x = NULL, y = "Score",
+    caption = "Source: Dave's Redistricting App. Each dot is one district."
+  ) +
+  theme_fl() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r compactness-table}
+compact |>
+  group_by(plan) |>
+  summarize(
+    `Median Reock` = sprintf("%0.3f", median(Reock, na.rm = TRUE)),
+    `Median Polsby-Popper` = sprintf("%0.3f", median(`Polsby-Popper`, na.rm = TRUE)),
+    `Median KIWYSI` = sprintf("%0.1f", median(`KIWYSI Score`, na.rm = TRUE)),
+    `# districts below PP 0.25` = sum(`Polsby-Popper` < 0.25, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  rename(Plan = plan) |>
+  kable(caption = "Median compactness scores and count of districts falling below a low Polsby-Popper threshold (0.25).")
+```

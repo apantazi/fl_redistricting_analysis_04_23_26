@@ -1,0 +1,354 @@
+---
+title: "How Florida's enacted 2022 congressional map has swung, election to election"
+subtitle: "District-by-district vote history across 16 statewide and federal contests"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    df_print: kable
+    theme: flatly
+    fig_width: 9
+    fig_height: 5.5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE, message = FALSE, warning = FALSE,
+  fig.align = "left", dpi = 150
+)
+source("_setup.R")
+```
+
+```{r load}
+enacted_wide <- load_plan("FL_2022_Congressional.csv", "Enacted 2022", TRUE)
+enacted_long <- long_elections(enacted_wide) |>
+  filter(!is.na(margin))
+
+# Tall district labels used across charts.
+enacted_long <- enacted_long |>
+  mutate(district = sprintf("FL-%02d", ID))
+
+n_elections <- n_distinct(enacted_long$code)
+```
+
+This notebook reads the enacted 2022 Florida congressional map (28 districts) and layers on the Dem-vs-Rep two-party vote from `r n_elections` contests between 2008 and 2024. A "margin" is the Democratic vote share minus the Republican vote share (so −0.08 means Republicans won by 8 points). A "swing" is the difference in margin between two elections.
+
+## Wins per district across all `r n_elections` contests
+
+```{r win-counts, fig.height=7}
+win_tally <- enacted_long |>
+  count(district, ID, winner) |>
+  pivot_wider(names_from = winner, values_from = n, values_fill = 0)
+
+for (p in c("D", "R", "Tie")) if (!p %in% names(win_tally)) win_tally[[p]] <- 0L
+
+win_tally <- win_tally |>
+  mutate(total_elections = D + R + Tie) |>
+  arrange(desc(D))
+
+win_long <- enacted_long |>
+  count(district, ID, winner) |>
+  mutate(winner = factor(winner, levels = c("R", "Tie", "D"))) |>
+  group_by(district) |>
+  mutate(d_wins = sum(n[winner == "D"])) |>
+  ungroup() |>
+  mutate(district = fct_reorder(district, d_wins))
+
+ggplot(win_long, aes(y = district, x = n, fill = winner)) +
+  geom_col(width = 0.75) +
+  scale_fill_manual(values = PARTY_COLORS, name = NULL,
+                    labels = c(R = "Republican wins", D = "Democratic wins", Tie = "Tie")) +
+  scale_x_continuous(breaks = seq(0, n_elections, 2), expand = expansion(mult = c(0, .02))) +
+  labs(
+    title = sprintf("Republican and Democratic wins in each of Florida's 28 enacted congressional districts across %d two-party contests, 2008–2024", n_elections),
+    subtitle = "Contests counted: 5 presidential, 4 Senate, 2 gubernatorial, 2 attorney general, 2 CFO, 1 U.S. House (2022)",
+    x = "Number of contests won", y = NULL,
+    caption = "Source: Dave's Redistricting App district-aggregated returns."
+  ) +
+  theme_fl() +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_line(color = "#E5E5E5", linewidth = 0.3))
+```
+
+```{r win-table}
+win_tally |>
+  transmute(District = district,
+            `Democratic wins` = D,
+            `Republican wins` = R,
+            `Contests` = total_elections) |>
+  arrange(desc(`Democratic wins`)) |>
+  kable(caption = "Count of contests won by each party in each district, 2008–2024.")
+```
+
+## Every election, every district: a margin grid
+
+```{r margin-heatmap, fig.height=7.5}
+election_order <- ELECTIONS |>
+  filter(code %in% enacted_long$code) |>
+  arrange(year, race) |>
+  pull(race_label)
+
+dist_order <- enacted_long |>
+  filter(code == "E_24_PRES") |>
+  arrange(ID) |>
+  pull(district)
+
+enacted_long |>
+  filter(race != "CONG") %>% 
+  mutate(
+    race_label = factor(race_label, levels = election_order),
+    district = factor(district, levels = dist_order)
+  ) |>
+  ggplot(aes(x = race_label, y = district, fill = margin)) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  scale_fill_gradient2(
+    low = PARTY_COLORS[["R"]], mid = "#F7F7F7", high = PARTY_COLORS[["D"]],
+    midpoint = 0, limits = c(-0.6, 0.6), oob = scales::squish,
+    labels = function(x) sprintf("%+d pts", round(x * 100)),
+    name = "Margin"
+  ) +
+  labs(
+    title = "Two-party margin in each enacted Florida congressional district, 2008–2024",
+    subtitle = "Blue = Democratic margin; red = Republican margin.",
+    x = NULL, y = NULL,
+    caption = "Margin = (Dem − Rep) / Total two-party vote. Source: Dave's Redistricting App."
+  ) +
+  theme_fl() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank())
+```
+
+## Presidential margins: 2016 → 2020 → 2024
+
+```{r pres-slope, fig.height=7}
+pres <- enacted_long |>
+  filter(race == "PRES", year %in% c(2008, 2012, 2016, 2020, 2024)) |>
+  select(district, ID, year, margin)
+
+pres_2024 <- pres |> filter(year == 2024)
+
+
+pres |>
+  mutate(district = factor(district, dist_order)) |>
+  ggplot(aes(x = factor(year), y = margin, group = district)) +
+  geom_hline(yintercept = 0, color = "#999999", linewidth = 0.3) +
+  geom_line(color = "#AAAAAA", linewidth = 0.4) +
+  geom_point(aes(color = margin > 0), size = 1.8) +
+  scale_color_manual(values = c(`TRUE` = PARTY_COLORS[["D"]], `FALSE` = PARTY_COLORS[["R"]]),
+                     guide = "none") +
+  scale_y_continuous(labels = function(x) sprintf("%+d", round(x * 100)),
+                     breaks = seq(-0.6, 0.6, 0.2)) +
+  facet_wrap(~ district, ncol = 7) +
+  labs(
+    title = "Presidential two-party margin in each enacted Florida district, 2008–2024",
+    subtitle = "Each panel is one district; the y-axis is Democratic margin in percentage points (positive = Dem).",
+    x = NULL, y = "Dem margin (pts)",
+    caption = "Each line runs 2008 → 2012 → 2016 → 2020 → 2024. Source: Dave's Redistricting App."
+  ) +
+  theme_fl() +
+  theme(strip.text = element_text(size = rel(0.75)),
+        axis.text.x = element_text(size = rel(0.75)))
+```
+
+## Which districts have swung the most?
+
+```{r swings-table}
+swing_pres <- enacted_long |>
+  filter(race == "PRES", year %in% c(2016, 2020, 2024)) |>
+  select(district, ID, year, margin) |>
+  pivot_wider(names_from = year, values_from = margin, names_prefix = "pres_") |>
+  mutate(
+    swing_16_20 = pres_2020 - pres_2016,
+    swing_20_24 = pres_2024 - pres_2020,
+    swing_16_24 = pres_2024 - pres_2016
+  )
+
+swing_pres |>
+  arrange(desc(abs(swing_20_24))) |>
+  head(12) |>
+  transmute(
+    District = district,
+    `2016 margin` = sprintf("%+0.1f", pres_2016 * 100),
+    `2020 margin` = sprintf("%+0.1f", pres_2020 * 100),
+    `2024 margin` = sprintf("%+0.1f", pres_2024 * 100),
+    `Swing 2020→2024 (pts)` = sprintf("%+0.1f", swing_20_24 * 100),
+    `Swing 2016→2024 (pts)` = sprintf("%+0.1f", swing_16_24 * 100)
+  ) |>
+  kable(caption = "Twelve enacted districts with the largest 2020-to-2024 presidential swing (positive = toward Democrats; negative = toward Republicans).")
+```
+
+```{r swings-chart, fig.height=7}
+swing_long <- swing_pres |>
+  select(district, ID, swing_16_20, swing_20_24) |>
+  pivot_longer(starts_with("swing"), names_to = "period", values_to = "swing") |>
+  mutate(period = recode(period,
+                         swing_16_20 = "2016 → 2020",
+                         swing_20_24 = "2020 → 2024"))
+
+order_by_20_24 <- swing_pres |> arrange(swing_20_24) |> pull(district)
+
+swing_long |>
+  mutate(district = factor(district, dist_order)) |>
+  ggplot(aes(x = swing, y = district, color = swing > 0)) +
+  geom_vline(xintercept = 0, color = "#999999", linewidth = 0.3) +
+  geom_segment(aes(xend = 0, yend = district), linewidth = 0.3) +
+  geom_point(size = 2) +
+  scale_color_manual(values = c(`TRUE` = PARTY_COLORS[["D"]], `FALSE` = PARTY_COLORS[["R"]]),
+                     guide = "none") +
+  scale_x_continuous(labels = function(x) sprintf("%+d", round(x * 100))) +
+  facet_wrap(~ period, nrow = 1) +
+  labs(
+    title = "District-by-district presidential swing in enacted Florida map, 2016–2024",
+    subtitle = "Each dot is one district. Positive values are shifts toward the Democratic nominee; negative are shifts toward the Republican nominee.",
+    x = "Change in Dem margin (pts)", y = NULL,
+    caption = "Source: Dave's Redistricting App."
+  ) +
+  theme_fl() +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_line(color = "#E5E5E5", linewidth = 0.3))
+```
+
+## Volatility: standard deviation of margin across all `r n_elections` contests
+
+A district with a high standard deviation has bounced around — the same voters have picked different parties in different years. A low standard deviation means the district votes the same way almost every time.
+
+```{r volatility, fig.height=7}
+vol <- enacted_long |>
+  group_by(district, ID) |>
+  summarize(
+    mean_margin = mean(margin),
+    sd_margin = sd(margin),
+    min_margin = min(margin),
+    max_margin = max(margin),
+    range = max_margin - min_margin,
+    .groups = "drop"
+  ) |>
+  arrange(desc(sd_margin))
+
+vol |>
+  mutate(district = fct_reorder(district, sd_margin)) |>
+  ggplot(aes(x = sd_margin * 100, y = district, fill = mean_margin > 0)) +
+  geom_col(width = 0.75) +
+  scale_fill_manual(values = c(`TRUE` = PARTY_COLORS[["D"]], `FALSE` = PARTY_COLORS[["R"]]),
+                    name = "Average winner",
+                    labels = c(`TRUE` = "Democratic", `FALSE` = "Republican")) +
+  scale_x_continuous(expand = expansion(mult = c(0, .02))) +
+  labs(
+    title = sprintf("Standard deviation of two-party margin across %d contests in each enacted Florida district", n_elections),
+    subtitle = "A higher value means the district swung more from election to election.",
+    x = "Standard deviation (pts)", y = NULL,
+    caption = "Source: Dave's Redistricting App, 2008–2024 contests."
+  ) +
+  theme_fl() +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_line(color = "#E5E5E5", linewidth = 0.3))
+```
+
+```{r volatility-table}
+vol |>
+  head(10) |>
+  transmute(
+    District = district,
+    `Mean margin (pts)` = sprintf("%+0.1f", mean_margin * 100),
+    `Range (pts)` = sprintf("%0.1f", range * 100),
+    `Std. dev. (pts)` = sprintf("%0.1f", sd_margin * 100),
+    `Min margin` = sprintf("%+0.1f", min_margin * 100),
+    `Max margin` = sprintf("%+0.1f", max_margin * 100)
+  ) |>
+  kable(caption = "Ten most volatile enacted districts, by standard deviation of two-party margin across 2008–2024 contests.")
+```
+
+## Compactness and partisanship of the enacted map
+
+Dave's Redistricting App reports three compactness metrics for each district:
+
+- **Reock**: district area divided by the area of the smallest enclosing circle. Higher is more compact (max 1).
+- **Polsby-Popper**: 4π·area / perimeter². Higher is more compact (max 1).
+- **KIWYSI**: a machine-learning score trained on "I know it when I see it" human ratings. Higher values correspond to *less* compact districts in this export.
+
+```{r compactness, fig.height=5}
+compact <- enacted_wide |>
+  transmute(
+    ID,
+    district = sprintf("FL-%02d", ID),
+    Reock,
+    `Polsby-Popper`,
+    `KIWYSI Score`
+  ) |>
+  left_join(
+    enacted_long |>
+      filter(code == "E_24_PRES") |>
+      select(ID, margin_24 = margin),
+    by = "ID"
+  )
+
+has_ggrepel <- requireNamespace("ggrepel", quietly = TRUE)
+
+p <- compact |>
+  ggplot(aes(x = Reock, y = `Polsby-Popper`, color = margin_24)) +
+  geom_point(size = 2.8)
+
+p <- if (has_ggrepel) {
+  p + ggrepel::geom_text_repel(aes(label = district), size = 2.8,
+                               color = "#555555", max.overlaps = 30)
+} else {
+  p + geom_text(aes(label = district), size = 2.8, color = "#555555",
+                hjust = -0.1, vjust = -0.3)
+}
+
+p +
+  scale_color_gradient2(
+    low = PARTY_COLORS[["R"]], mid = "#DDDDDD", high = PARTY_COLORS[["D"]],
+    midpoint = 0,
+    labels = function(x) sprintf("%+d", round(x * 100)),
+    name = "2024 Pres margin (pts)"
+  ) +
+  labs(
+    title = "Compactness vs. 2024 presidential margin in the enacted Florida map",
+    subtitle = "Each point is one congressional district. Up and right is more compact on both measures.",
+    x = "Reock score (higher = more compact)",
+    y = "Polsby-Popper score (higher = more compact)",
+    caption = "Compactness metrics from Dave's Redistricting App."
+  ) +
+  theme_fl()
+```
+
+## Who represents each of these districts today?
+
+```{r incumbents}
+reps <- load_fl_reps()
+if (!is.null(reps)) {
+  rating_24 <- enacted_long |>
+    filter(code == "E_24_PRES") |>
+    transmute(ID,
+              margin_24 = margin,
+              rating_24 = rate_margin(margin))
+  rating_20 <- enacted_long |>
+    filter(code == "E_20_PRES") |>
+    transmute(ID,
+              margin_20 = margin,
+              rating_20 = rate_margin(margin))
+  tbl <- rating_24 |>
+    left_join(rating_20, by = "ID") |>
+    left_join(reps, by = "ID") |>
+    arrange(ID) |>
+    transmute(
+      District = sprintf("FL-%02d", ID),
+      Incumbent = incumbent,
+      Party = incumbent_party,
+      `2020 Pres margin` = sprintf("%+0.1f", margin_20 * 100),
+      `2024 Pres margin` = sprintf("%+0.1f", margin_24 * 100),
+      `2020 rating` = rating_20,
+      `2024 rating` = rating_24,
+      `Mismatch?` = if_else(
+        (incumbent_party == "R" & margin_24 > 0) | (incumbent_party == "D" & margin_24 < 0),
+        "Seat favored the other party in 2024", ""
+      )
+    )
+  kable(tbl, caption = "Current FL House delegation joined to the enacted-map numbers. A mismatch flags a district whose 2024 presidential result did not match the incumbent's party.")
+} else {
+  cat("Legislator roster could not be fetched (offline). Re-knit with network access to populate this section.\n")
+}
+```
